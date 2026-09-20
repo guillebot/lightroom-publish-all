@@ -6,6 +6,8 @@
   publication records returned by getPublishedPhotos().
 ]]
 
+local LrTasks = import "LrTasks"
+
 local PublishStatus = {}
 
 -- Photos that were published but no longer carry a remote id (or were never
@@ -37,7 +39,9 @@ function PublishStatus.pendingCounts(collection)
     unknown = false,
   }
 
-  local ok, err = pcall(function()
+  -- Catalog photo APIs can yield. Lua's bare pcall forbids that and turns
+  -- every collection into "status unreadable"; LrTasks.pcall allows yields.
+  local ok, err = LrTasks.pcall(function()
     local members = collection:getPhotos() or {}
     local publishedPhotos = collection:getPublishedPhotos() or {}
 
@@ -53,7 +57,7 @@ function PublishStatus.pendingCounts(collection)
 
     local recordedIds = {}
     for _, publishedPhoto in ipairs(publishedPhotos) do
-      local photoOk, photo = pcall(function()
+      local photoOk, photo = LrTasks.pcall(function()
         return publishedPhoto:getPhoto()
       end)
       local id = (photoOk and photo) and photo.localIdentifier or nil

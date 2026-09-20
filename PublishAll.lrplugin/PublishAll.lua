@@ -40,6 +40,11 @@ local DEFAULT_STALL_MINUTES = 15
 local LIVENESS_PROBE_SECONDS = 20
 local LIVENESS_MAX_PHOTOS = 20000
 
+-- If publishNow never invokes its completion callback and we cannot probe
+-- pending counts (status was unreadable), give up after this many seconds
+-- even when the stall popup is set to "no limit".
+local CALLBACK_FALLBACK_SECONDS = 120
+
 local function progressBar(done, total)
   local fraction = 0
   if total and total > 0 then
@@ -268,13 +273,21 @@ local function runPublishPass(props, targets, state, progress, log)
       setProp("status_" .. i, "pending")
       stats.queued = stats.queued + 1
       queue[#queue + 1] = { index = i, target = target, counts = counts }
-      log:write(string.format("queued   %s (%s)", target.label, PublishStatus.describe(counts)))
+      if counts.unknown and counts.message then
+        log:write(string.format(
+          "queued   %s (%s: %s)",
+          target.label, PublishStatus.describe(counts), counts.message
+        ))
+      else
+        log:write(string.format("queued   %s (%s)", target.label, PublishStatus.describe(counts)))
+      end
     else
       setProp("status_" .. i, "up to date")
       stats.upToDate = stats.upToDate + 1
     end
 
     refreshCounters()
+    -- Cooperative yield so the floating window can redraw between checks.
     LrTasks.yield()
   end
 
@@ -317,9 +330,9 @@ local function runPublishPass(props, targets, state, progress, log)
     local finished = false
     local outcome
 
-    -- publishNow can throw straight away, and a publish service that fails
-    -- may never invoke the callback at all, so both paths are handled.
-    local started, err = pcall(function()
+    -- publishNow (and many catalog APIs) may yield. Must use LrTasks.pcall,
+    -- not Lua's bare pcall, or Lightroom aborts with "yielding is not allowed".
+    local started, err = LrTasks.pcall(function()
       target.collection:publishNow(function()
         finished = true
       end)
@@ -344,6 +357,14 @@ local function runPublishPass(props, targets, state, progress, log)
       local remaining = entry.counts and entry.counts.total or nil
       local lastProgressAt = startedAt
       local nextProbeAt = startedAt + LIVENESS_PROBE_SECONDS
+      -- When counts are unknown we cannot detect progress, so enforce a
+      -- hard ceiling so a silent publishNow does not hang forever.
+      local hardLimit = stallSeconds
+      if not canProbe then
+        if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
+          hardLimit = CALLBACK_FALLBACK_SECONDS
+        end
+      end
 
       while not finished do
         if progress:isCanceled() then
@@ -375,7 +396,12 @@ local function runPublishPass(props, targets, state, progress, log)
         end
         setProp("detail_" .. i, detail)
 
-        if stallSeconds > 0 and (now - lastProgressAt) > stallSeconds then
+        if canProbe then
+          if stallSeconds > 0 and (now - lastProgressAt) > stallSeconds then
+            outcome = "stalled"
+            break
+          end
+        elseif (now - startedAt) > hardLimit then
           outcome = "stalled"
           break
         end
@@ -458,94 +484,96 @@ local function runPublishPass(props, targets, state, progress, log)
   return headline
 end
 
-LrTasks.startAsyncTask(function()
-  LrFunctionContext.callWithContext("PublishAllPending", function(context)
-    local targets = collectTargets()
+-- postAsyncTaskWithContext starts a real async task that may yield, and
+-- supplies a function context for property bindings / progress scopes.
+LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context)
+  local targets = collectTargets()
 
-    if #targets == 0 then
-      LrDialogs.message(
-        "Publish All Pending",
-        "No published collections were found in this catalog.",
-        "info"
-      )
-      return
-    end
+  if #targets == 0 then
+    LrDialogs.message(
+      "Publish All Pending",
+      "No published collections were found in this catalog.",
+      "info"
+    )
+    return
+  end
 
-    local log = PublishLog.create()
-    log:write(string.format("found %d published collection(s)", #targets))
+  local log = PublishLog.create()
+  log:write(string.format("found %d published collection(s)", #targets))
 
-    local prefs = LrPrefs.prefsForPlugin()
-    local props = LrBinding.makePropertyTable(context)
-    props.headline = string.format("Found %d published collection(s).", #targets)
-    props.bar = progressBar(0, #targets)
-    props.counters = ""
-    props.footer = "Closing this window does not stop the run. Log: " .. log.path
-    props.running = true
-    props.stopRequested = false
-    props.skipRequested = false
-    props.stallMinutes = prefs.stallMinutes or DEFAULT_STALL_MINUTES
+  local prefs = LrPrefs.prefsForPlugin()
+  local props = LrBinding.makePropertyTable(context)
+  props.headline = string.format("Found %d published collection(s).", #targets)
+  props.bar = progressBar(0, #targets)
+  props.counters = ""
+  props.footer = "Closing this window does not stop the run. Log: " .. log.path
+  props.running = true
+  props.stopRequested = false
+  props.skipRequested = false
+  props.stallMinutes = prefs.stallMinutes or DEFAULT_STALL_MINUTES
 
-    props:addObserver("stallMinutes", function()
-      prefs.stallMinutes = props.stallMinutes
-    end)
-
-    for i = 1, #targets do
-      props["status_" .. i] = "waiting"
-      props["detail_" .. i] = ""
-    end
-
-    local state = { closed = false, finished = false, logPath = log.path }
-    local contents = buildContents(props, targets, state)
-
-    -- Lightroom's progress area is the only part of this that survives the
-    -- window being closed, and it carries the cancel control.
-    local progress = LrProgressScope({
-      title = "Publish All Pending",
-      functionContext = context,
-    })
-    progress:setCancelable(true)
-
-    -- Show the window without blocking this task. A nested startAsyncTask
-    -- worker used to call LrTasks.yield() from a context where yielding is
-    -- not allowed, which aborted the run at "pending / 0%".
-    LrDialogs.presentFloatingDialog(_PLUGIN, {
-      title = "Publish All Pending",
-      contents = contents,
-      blockTask = false,
-      save_frame = "publishAllWindowPosition",
-      onShow = function(dialog)
-        state.closeDialog = dialog.close
-      end,
-      windowWillClose = function()
-        state.closed = true
-      end,
-    })
-
-    -- Run the check/publish pass in this same async task so yield/sleep work.
-    local ok, result = pcall(runPublishPass, props, targets, state, progress, log)
-
-    if not ok then
-      pcall(function()
-        props.running = false
-        props.headline = "Stopped by an unexpected error."
-        props.footer = tostring(result)
-      end)
-      log:write("ERROR    " .. tostring(result))
-      result = "Publish All Pending stopped: " .. tostring(result)
-    end
-
-    state.finished = true
-    progress:done()
-
-    if state.closed then
-      LrDialogs.showBezel(tostring(result), 4)
-    end
-
-    -- Hold the function context open while the window is still visible so the
-    -- bound UI keeps working after the run ends. (If the user already closed
-    -- it during the run, the context was kept alive by runPublishPass itself.)
-    while not state.closed do
-      LrTasks.sleep(0.5)
-    end
+  props:addObserver("stallMinutes", function()
+    prefs.stallMinutes = props.stallMinutes
   end)
+
+  for i = 1, #targets do
+    props["status_" .. i] = "waiting"
+    props["detail_" .. i] = ""
+  end
+
+  local state = { closed = false, finished = false, logPath = log.path }
+  local contents = buildContents(props, targets, state)
+
+  -- Lightroom's progress area is the only part of this that survives the
+  -- window being closed, and it carries the cancel control.
+  local progress = LrProgressScope({
+    title = "Publish All Pending",
+    functionContext = context,
+  })
+  progress:setCancelable(true)
+
+  -- Non-blocking so this task can keep yielding through the publish pass.
+  LrDialogs.presentFloatingDialog(_PLUGIN, {
+    title = "Publish All Pending",
+    contents = contents,
+    blockTask = false,
+    save_frame = "publishAllWindowPosition",
+    onShow = function(dialog)
+      state.closeDialog = dialog.close
+    end,
+    windowWillClose = function()
+      state.closed = true
+    end,
+  })
+
+  -- Let the floating window paint before the first catalog walk.
+  LrTasks.yield()
+
+  -- Lua's bare pcall forbids yielding inside the protected call. The previous
+  -- hang at "pending / 0%" after the first collection was exactly that:
+  -- runPublishPass called LrTasks.yield() under pcall. LrTasks.pcall allows it.
+  local ok, result = LrTasks.pcall(runPublishPass, props, targets, state, progress, log)
+
+  if not ok then
+    pcall(function()
+      props.running = false
+      props.headline = "Stopped by an unexpected error."
+      props.footer = tostring(result)
+    end)
+    log:write("ERROR    " .. tostring(result))
+    result = "Publish All Pending stopped: " .. tostring(result)
+  end
+
+  state.finished = true
+  progress:done()
+
+  if state.closed then
+    LrDialogs.showBezel(tostring(result), 4)
+  end
+
+  -- Hold the function context open while the window is still visible so the
+  -- bound UI keeps working after the run ends.
+  while not state.closed do
+    LrTasks.sleep(0.5)
+  end
 end)
