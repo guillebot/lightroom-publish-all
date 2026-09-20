@@ -505,33 +505,13 @@ LrTasks.startAsyncTask(function()
     })
     progress:setCancelable(true)
 
-    LrTasks.startAsyncTask(function()
-      local ok, result = pcall(runPublishPass, props, targets, state, progress, log)
-
-      if not ok then
-        pcall(function()
-          props.running = false
-          props.headline = "Stopped by an unexpected error."
-          props.footer = tostring(result)
-        end)
-        log:write("ERROR    " .. tostring(result))
-        result = "Publish All Pending stopped: " .. tostring(result)
-      end
-
-      state.finished = true
-      progress:done()
-
-      if state.closed then
-        LrDialogs.showBezel(tostring(result), 4)
-      end
-    end)
-
-    -- blockTask keeps this function context (and the bindings) alive while
-    -- the window is open.
+    -- Show the window without blocking this task. A nested startAsyncTask
+    -- worker used to call LrTasks.yield() from a context where yielding is
+    -- not allowed, which aborted the run at "pending / 0%".
     LrDialogs.presentFloatingDialog(_PLUGIN, {
       title = "Publish All Pending",
       contents = contents,
-      blockTask = true,
+      blockTask = false,
       save_frame = "publishAllWindowPosition",
       onShow = function(dialog)
         state.closeDialog = dialog.close
@@ -541,9 +521,30 @@ LrTasks.startAsyncTask(function()
       end,
     })
 
-    -- The window is gone but the run may not be: hold the context open so
-    -- the worker keeps its progress scope and property table.
-    while not state.finished do
+    -- Run the check/publish pass in this same async task so yield/sleep work.
+    local ok, result = pcall(runPublishPass, props, targets, state, progress, log)
+
+    if not ok then
+      pcall(function()
+        props.running = false
+        props.headline = "Stopped by an unexpected error."
+        props.footer = tostring(result)
+      end)
+      log:write("ERROR    " .. tostring(result))
+      result = "Publish All Pending stopped: " .. tostring(result)
+    end
+
+    state.finished = true
+    progress:done()
+
+    if state.closed then
+      LrDialogs.showBezel(tostring(result), 4)
+    end
+
+    -- Hold the function context open while the window is still visible so the
+    -- bound UI keeps working after the run ends. (If the user already closed
+    -- it during the run, the context was kept alive by runPublishPass itself.)
+    while not state.closed do
       LrTasks.sleep(0.5)
     end
   end)
