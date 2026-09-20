@@ -17,20 +17,20 @@ Collections with nothing pending (no new, modified, or to-remove photos) are ski
 A floating window opens with one row per published collection:
 
 ```
-Publishing 2 of 5: Flickr  >  Travel / Iceland
-[==============----------------]  47%  (2/5)
-Pending: 5      Nothing pending: 18      Published: 1      Failed: 0
+Publishing: Flickr  >  Travel / Iceland  ·  Checking 12 of 40
+[========----------------------]  28%  (11/40)
+Published 1   Incomplete 0   Skipped 0   Failed 0   |   Pending 3   Up to date 8   |   Checking 12/40
 
 published    Flickr  >  Portfolio                      done in 41s
 publishing   Flickr  >  Travel / Iceland               publishing... 1m 12s
 incomplete   Hard Drive  >  Web exports                still 2 new
-timed out    SmugMug  >  Family                        no result after 30m 00s; moved on
+stalled      SmugMug  >  Family                        no progress; moved on after 15m 02s
 pending      Hard Drive  >  Archive                    3 new, 1 modified
 up to date   Zenfolio  >  Prints                       nothing pending
 waiting      SmugMug  >  Events
 ```
 
-The run has two phases. First every collection is inspected and labelled with what is pending, then the queued collections are published one at a time with an elapsed timer. The window stays open when the run ends so you can read the results.
+Discovery and publishing are interleaved: as soon as a collection with pending work is found, it starts publishing while the rest of the catalog is still being checked. Only one `publishNow` runs at a time. The window stays open when the run ends so you can read the results.
 
 - **Skip current** — gives up on the collection in progress and moves to the next one.
 - **Stop after current** — stops queueing new collections; the one in progress is allowed to finish.

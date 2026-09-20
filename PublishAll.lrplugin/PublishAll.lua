@@ -2,8 +2,10 @@
   Publish All Pending Collections
 
   Opens a floating window listing every published collection across all
-  publish services, checks what is pending in each one, then publishes the
-  collections that have work. Collections with nothing pending are skipped.
+  publish services, checks what is pending in each one, and publishes the
+  collections that have work. Publishing starts as soon as the first
+  collection with pending items is found; discovery of the rest continues
+  while that publish runs. Collections with nothing pending are skipped.
 
   Lightroom only uploads what it already considers pending (new / modified /
   to-remove); nothing is marked for republish here.
@@ -112,22 +114,26 @@ end
 local function buildContents(props, targets, state)
   local f = LrView.osFactory()
 
-  local listArgs = { spacing = 2 }
+  local listArgs = {
+    fill_horizontal = 1,
+    spacing = 2,
+  }
   for i, target in ipairs(targets) do
     listArgs[#listArgs + 1] = f:row {
+      fill_horizontal = 1,
       spacing = f:label_spacing(),
       f:static_text {
         title = bind("status_" .. i),
-        width_in_chars = 11,
+        width_in_chars = 12,
       },
       f:static_text {
         title = target.label,
-        width_in_chars = 44,
+        fill_horizontal = 1,
         truncation = "middle",
       },
       f:static_text {
         title = bind("detail_" .. i),
-        width_in_chars = 30,
+        width_in_chars = 34,
         truncation = "tail",
       },
     }
@@ -135,32 +141,35 @@ local function buildContents(props, targets, state)
 
   return f:column {
     bind_to_object = props,
+    fill_horizontal = 1,
     spacing = f:control_spacing(),
 
     f:static_text {
       title = bind("headline"),
       font = "<system/bold>",
-      width_in_chars = 92,
+      fill_horizontal = 1,
     },
     f:static_text {
       title = bind("bar"),
-      width_in_chars = 92,
+      fill_horizontal = 1,
     },
     f:static_text {
       title = bind("counters"),
-      width_in_chars = 92,
+      fill_horizontal = 1,
     },
 
     f:separator { fill_horizontal = 1 },
 
     f:scrolled_view {
-      width = 800,
+      fill_horizontal = 1,
+      width = 920,
       height = 360,
       horizontal_scroller = false,
       f:column(listArgs),
     },
 
     f:row {
+      fill_horizontal = 1,
       spacing = f:control_spacing(),
       f:push_button {
         title = "Skip current",
@@ -209,14 +218,14 @@ local function buildContents(props, targets, state)
 
     f:static_text {
       title = bind("footer"),
-      width_in_chars = 92,
+      fill_horizontal = 1,
       truncation = "middle",
     },
   }
 end
 
--- Runs the check pass and then publishes queued collections, reporting each
--- step through the bound property table and the Lightroom progress area.
+-- Discovers pending collections and publishes them one at a time, starting
+-- the first publish as soon as anything is queued (discovery keeps going).
 local function runPublishPass(props, targets, state, progress, log)
   local function setProp(key, value)
     pcall(function()
@@ -234,16 +243,36 @@ local function runPublishPass(props, targets, state, progress, log)
   }
 
   local issues = {}
+  local queue = {}
+  local nextIndex = 1
+  local checked = 0
+  local discoveryDone = false
+  local current = nil
+
+  local function publishFinishedCount()
+    return stats.published + stats.incomplete + stats.skipped + stats.failed
+  end
 
   local function refreshCounters()
+    local waiting = #queue
+    if current then
+      waiting = waiting + 1
+    end
+    local scanPart
+    if discoveryDone then
+      scanPart = string.format("Checked %d/%d", checked, #targets)
+    else
+      scanPart = string.format("Checking %d/%d", checked, #targets)
+    end
     setProp("counters", string.format(
-      "Published %d   Incomplete %d   Skipped %d   Failed %d      |      Pending %d   Up to date %d",
+      "Published %d   Incomplete %d   Skipped %d   Failed %d      |      Pending %d   Up to date %d      |      %s",
       stats.published,
       stats.incomplete,
       stats.skipped,
       stats.failed,
-      stats.queued,
-      stats.upToDate
+      waiting,
+      stats.upToDate,
+      scanPart
     ))
   end
 
@@ -251,20 +280,59 @@ local function runPublishPass(props, targets, state, progress, log)
     return props.stopRequested == true or progress:isCanceled()
   end
 
-  refreshCounters()
+  local function updateProgressUi()
+    local total = #targets
+    local finished = publishFinishedCount()
 
-  local queue = {}
-
-  for i, target in ipairs(targets) do
-    if stopping() then
-      break
+    if current then
+      local label = current.entry.target.label
+      if discoveryDone then
+        setProp("headline", string.format(
+          "Publishing %d of %d: %s",
+          finished + 1,
+          stats.queued,
+          label
+        ))
+      else
+        setProp("headline", string.format(
+          "Publishing: %s  ·  Checking %d of %d",
+          label, math.min(checked + 1, total), total
+        ))
+      end
+      progress:setCaption("Publishing: " .. label)
+    elseif not discoveryDone then
+      setProp("headline", string.format("Checking %d of %d collections", math.min(nextIndex, total), total))
+      progress:setCaption(string.format("Checking %d of %d", checked, total))
     end
 
-    setProp("headline", string.format("Checking %d of %d collections", i, #targets))
-    setProp("bar", progressBar(i - 1, #targets))
+    if discoveryDone and stats.queued > 0 then
+      setProp("bar", progressBar(finished, stats.queued))
+      progress:setPortionComplete(finished, stats.queued)
+    else
+      setProp("bar", progressBar(checked, total))
+      progress:setPortionComplete(checked, total)
+    end
+
+    refreshCounters()
+  end
+
+  local function discoverOne()
+    if discoveryDone or nextIndex > #targets then
+      discoveryDone = true
+      return false
+    end
+    if stopping() then
+      discoveryDone = true
+      return false
+    end
+
+    local i = nextIndex
+    local target = targets[i]
+    nextIndex = nextIndex + 1
+    checked = checked + 1
+
     setProp("status_" .. i, "checking")
     progress:setCaption(string.format("Checking %d of %d", i, #targets))
-    progress:setPortionComplete(i - 1, #targets)
 
     local counts = PublishStatus.pendingCounts(target.collection)
     setProp("detail_" .. i, PublishStatus.describe(counts))
@@ -286,139 +354,18 @@ local function runPublishPass(props, targets, state, progress, log)
       stats.upToDate = stats.upToDate + 1
     end
 
-    refreshCounters()
-    -- Cooperative yield so the floating window can redraw between checks.
-    LrTasks.yield()
+    if nextIndex > #targets then
+      discoveryDone = true
+    end
+    return true
   end
 
-  setProp("bar", progressBar(#targets, #targets))
-
-  if #queue == 0 then
-    local headline
-    if stopping() then
-      headline = "Stopped before publishing."
-    else
-      headline = string.format("Nothing to publish - checked %d collection(s).", #targets)
-    end
-    setProp("headline", headline)
-    setProp("bar", progressBar(1, 1))
-    setProp("footer", "")
-    setProp("running", false)
-    return headline
-  end
-
-  for position, entry in ipairs(queue) do
-    if stopping() then
-      break
-    end
-
+  local function settleOutcome(entry, outcome, startedAt)
     local i = entry.index
     local target = entry.target
-
-    setProp("skipRequested", false)
-    setProp("headline", string.format(
-      "Publishing %d of %d: %s", position, #queue, target.label
-    ))
-    setProp("bar", progressBar(position - 1, #queue))
-    setProp("status_" .. i, "publishing")
-    progress:setCaption(string.format("Publishing %d of %d: %s", position, #queue, target.label))
-    progress:setPortionComplete(position - 1, #queue)
-
-    log:write("publish  " .. target.label)
-
-    local startedAt = LrDate.currentTime()
-    local finished = false
-    local outcome
-
-    -- publishNow (and many catalog APIs) may yield. Must use LrTasks.pcall,
-    -- not Lua's bare pcall, or Lightroom aborts with "yielding is not allowed".
-    local started, err = LrTasks.pcall(function()
-      target.collection:publishNow(function()
-        finished = true
-      end)
-    end)
-
-    if not started then
-      outcome = "failed"
-      stats.failed = stats.failed + 1
-      issues[#issues + 1] = target.label .. " -- " .. tostring(err)
-      setProp("status_" .. i, "FAILED")
-      setProp("detail_" .. i, tostring(err))
-      log:write("FAILED   " .. target.label .. " -- " .. tostring(err))
-    else
-      local stallSeconds = (tonumber(props.stallMinutes) or 0) * 60
-
-      -- Watching the remaining count rather than total elapsed time means a
-      -- slow but healthy upload is left alone, while a service sitting behind
-      -- its own error dialog is caught quickly.
-      local canProbe = entry.counts ~= nil
-        and not entry.counts.unknown
-        and (entry.counts.memberCount or 0) <= LIVENESS_MAX_PHOTOS
-      local remaining = entry.counts and entry.counts.total or nil
-      local lastProgressAt = startedAt
-      local nextProbeAt = startedAt + LIVENESS_PROBE_SECONDS
-      -- When counts are unknown we cannot detect progress, so enforce a
-      -- hard ceiling so a silent publishNow does not hang forever.
-      local hardLimit = stallSeconds
-      if not canProbe then
-        if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
-          hardLimit = CALLBACK_FALLBACK_SECONDS
-        end
-      end
-
-      while not finished do
-        if progress:isCanceled() then
-          outcome = "cancelled"
-          break
-        end
-
-        if props.skipRequested then
-          outcome = "skipped"
-          break
-        end
-
-        local now = LrDate.currentTime()
-        local detail = "publishing... " .. elapsedText(now - startedAt)
-
-        if canProbe and now >= nextProbeAt then
-          nextProbeAt = now + LIVENESS_PROBE_SECONDS
-          local snapshot = PublishStatus.pendingCounts(target.collection)
-          if not snapshot.unknown then
-            if remaining == nil or snapshot.total < remaining then
-              remaining = snapshot.total
-              lastProgressAt = now
-            end
-          end
-        end
-
-        if remaining then
-          detail = detail .. "  (" .. remaining .. " left)"
-        end
-        setProp("detail_" .. i, detail)
-
-        if canProbe then
-          if stallSeconds > 0 and (now - lastProgressAt) > stallSeconds then
-            outcome = "stalled"
-            break
-          end
-        elseif (now - startedAt) > hardLimit then
-          outcome = "stalled"
-          break
-        end
-
-        LrTasks.sleep(POLL_SECONDS)
-      end
-
-      if finished then
-        outcome = "done"
-      end
-    end
-
     local elapsed = LrDate.currentTime() - startedAt
 
     if outcome == "done" then
-      -- Confirm the queue actually drained. A publish service that reported
-      -- completion after its own error dialog will still have work left.
       local after = PublishStatus.pendingCounts(target.collection)
       if not after.unknown and after.total > 0 then
         stats.incomplete = stats.incomplete + 1
@@ -454,21 +401,187 @@ local function runPublishPass(props, targets, state, progress, log)
       setProp("status_" .. i, "cancelled")
       setProp("detail_" .. i, "cancelled after " .. elapsedText(elapsed))
       log:write("cancel   " .. target.label)
+    elseif outcome == "failed" then
+      -- failure fields already set by startPublish
     end
-
-    refreshCounters()
   end
 
-  setProp("bar", progressBar(#queue, #queue))
+  local function startPublish()
+    if current ~= nil or #queue == 0 or stopping() then
+      return false
+    end
+
+    local entry = table.remove(queue, 1)
+    local i = entry.index
+    local target = entry.target
+
+    setProp("skipRequested", false)
+    setProp("status_" .. i, "publishing")
+    log:write("publish  " .. target.label)
+
+    local startedAt = LrDate.currentTime()
+    local publishState = { done = false }
+
+    -- publishNow (and many catalog APIs) may yield. Must use LrTasks.pcall,
+    -- not Lua's bare pcall, or Lightroom aborts with "yielding is not allowed".
+    local started, err = LrTasks.pcall(function()
+      target.collection:publishNow(function()
+        publishState.done = true
+      end)
+    end)
+
+    if not started then
+      stats.failed = stats.failed + 1
+      issues[#issues + 1] = target.label .. " -- " .. tostring(err)
+      setProp("status_" .. i, "FAILED")
+      setProp("detail_" .. i, tostring(err))
+      log:write("FAILED   " .. target.label .. " -- " .. tostring(err))
+      return true
+    end
+
+    local stallSeconds = (tonumber(props.stallMinutes) or 0) * 60
+    local canProbe = entry.counts ~= nil
+      and not entry.counts.unknown
+      and (entry.counts.memberCount or 0) <= LIVENESS_MAX_PHOTOS
+    local remaining = entry.counts and entry.counts.total or nil
+    local hardLimit = stallSeconds
+    if not canProbe then
+      if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
+        hardLimit = CALLBACK_FALLBACK_SECONDS
+      end
+    end
+
+    current = {
+      entry = entry,
+      startedAt = startedAt,
+      publishState = publishState,
+      canProbe = canProbe,
+      remaining = remaining,
+      lastProgressAt = startedAt,
+      nextProbeAt = startedAt + LIVENESS_PROBE_SECONDS,
+      stallSeconds = stallSeconds,
+      hardLimit = hardLimit,
+    }
+    return true
+  end
+
+  local function pollPublish()
+    if not current then
+      return
+    end
+
+    local entry = current.entry
+    local i = entry.index
+    local target = entry.target
+    local now = LrDate.currentTime()
+    local outcome = nil
+
+    if current.publishState.done then
+      outcome = "done"
+    elseif progress:isCanceled() then
+      outcome = "cancelled"
+    elseif props.skipRequested then
+      outcome = "skipped"
+    else
+      local detail = "publishing... " .. elapsedText(now - current.startedAt)
+
+      if current.canProbe and now >= current.nextProbeAt then
+        current.nextProbeAt = now + LIVENESS_PROBE_SECONDS
+        local snapshot = PublishStatus.pendingCounts(target.collection)
+        if not snapshot.unknown then
+          if current.remaining == nil or snapshot.total < current.remaining then
+            current.remaining = snapshot.total
+            current.lastProgressAt = now
+          end
+        end
+      end
+
+      if current.remaining then
+        detail = detail .. "  (" .. current.remaining .. " left)"
+      end
+      setProp("detail_" .. i, detail)
+
+      if current.canProbe then
+        if current.stallSeconds > 0 and (now - current.lastProgressAt) > current.stallSeconds then
+          outcome = "stalled"
+        end
+      elseif (now - current.startedAt) > current.hardLimit then
+        outcome = "stalled"
+      end
+    end
+
+    if outcome then
+      settleOutcome(entry, outcome, current.startedAt)
+      current = nil
+    end
+  end
+
+  refreshCounters()
+  updateProgressUi()
+
+  -- Interleaved discovery + sequential publish: start the first publish as
+  -- soon as anything is queued; keep scanning while a publish is in flight.
+  while true do
+    if not current and #queue > 0 and not stopping() then
+      startPublish()
+      updateProgressUi()
+    end
+
+    if not discoveryDone and not stopping() then
+      if not current then
+        while not discoveryDone and #queue == 0 and not stopping() do
+          discoverOne()
+          updateProgressUi()
+          LrTasks.yield()
+        end
+      else
+        discoverOne()
+        updateProgressUi()
+      end
+    elseif stopping() and not discoveryDone then
+      discoveryDone = true
+    end
+
+    if current then
+      pollPublish()
+      updateProgressUi()
+      if current then
+        LrTasks.sleep(POLL_SECONDS)
+      end
+    elseif discoveryDone and #queue == 0 then
+      break
+    elseif stopping() then
+      break
+    else
+      LrTasks.yield()
+    end
+  end
+
+  if stats.queued == 0 then
+    local headline
+    if stopping() then
+      headline = "Stopped before publishing."
+    else
+      headline = string.format("Nothing to publish - checked %d collection(s).", #targets)
+    end
+    setProp("headline", headline)
+    setProp("bar", progressBar(1, 1))
+    setProp("footer", "")
+    setProp("running", false)
+    refreshCounters()
+    return headline
+  end
+
+  setProp("bar", progressBar(publishFinishedCount(), stats.queued))
   setProp("running", false)
 
   local headline
   if progress:isCanceled() then
-    headline = string.format("Cancelled. Published %d of %d queued collection(s).", stats.published, #queue)
+    headline = string.format("Cancelled. Published %d of %d queued collection(s).", stats.published, stats.queued)
   elseif props.stopRequested then
-    headline = string.format("Stopped. Published %d of %d queued collection(s).", stats.published, #queue)
+    headline = string.format("Stopped. Published %d of %d queued collection(s).", stats.published, stats.queued)
   else
-    headline = string.format("Finished. Published %d of %d queued collection(s).", stats.published, #queue)
+    headline = string.format("Finished. Published %d of %d queued collection(s).", stats.published, stats.queued)
   end
   setProp("headline", headline)
   log:write(headline)
@@ -481,6 +594,7 @@ local function runPublishPass(props, targets, state, progress, log)
     setProp("footer", "No errors. Log: " .. log.path)
   end
 
+  refreshCounters()
   return headline
 end
 
