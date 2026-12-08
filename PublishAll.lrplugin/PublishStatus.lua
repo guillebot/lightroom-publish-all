@@ -10,6 +10,9 @@ local LrTasks = import "LrTasks"
 
 local PublishStatus = {}
 
+-- Yield during large catalog walks so the status window keeps updating.
+local YIELD_EVERY_PHOTOS = 400
+
 -- Photos that were published but no longer carry a remote id (or were never
 -- uploaded) are treated as new rather than as published.
 local function wasPublished(publishedPhoto)
@@ -29,7 +32,9 @@ end
 -- Returns { newCount, modifiedCount, removedCount, total, unknown, message }.
 -- On any SDK error the collection is reported as unknown so the caller can
 -- still publish it instead of silently skipping work.
-function PublishStatus.pendingCounts(collection)
+-- Optional onProgress(phase, done, total) may run during long walks (phases:
+-- "members", "published", "members-new").
+function PublishStatus.pendingCounts(collection, onProgress)
   local counts = {
     newCount = 0,
     modifiedCount = 0,
@@ -39,6 +44,19 @@ function PublishStatus.pendingCounts(collection)
     unknown = false,
   }
 
+  local function reportProgress(phase, done, total)
+    if onProgress then
+      pcall(onProgress, phase, done, total)
+    end
+  end
+
+  local function maybeYield(phase, index, total)
+    if index > 0 and index % YIELD_EVERY_PHOTOS == 0 then
+      reportProgress(phase, index, total)
+      LrTasks.yield()
+    end
+  end
+
   -- Catalog photo APIs can yield. Lua's bare pcall forbids that and turns
   -- every collection into "status unreadable"; LrTasks.pcall allows yields.
   local ok, err = LrTasks.pcall(function()
@@ -46,9 +64,12 @@ function PublishStatus.pendingCounts(collection)
     local publishedPhotos = collection:getPublishedPhotos() or {}
 
     counts.memberCount = #members
+    local memberTotal = #members
+    local publishedTotal = #publishedPhotos
 
     local memberIds = {}
-    for _, photo in ipairs(members) do
+    for i, photo in ipairs(members) do
+      maybeYield("members", i, memberTotal)
       local id = photo.localIdentifier
       if id then
         memberIds[id] = true
@@ -56,7 +77,8 @@ function PublishStatus.pendingCounts(collection)
     end
 
     local recordedIds = {}
-    for _, publishedPhoto in ipairs(publishedPhotos) do
+    for i, publishedPhoto in ipairs(publishedPhotos) do
+      maybeYield("published", i, publishedTotal)
       local photoOk, photo = LrTasks.pcall(function()
         return publishedPhoto:getPhoto()
       end)
@@ -78,7 +100,8 @@ function PublishStatus.pendingCounts(collection)
       end
     end
 
-    for _, photo in ipairs(members) do
+    for i, photo in ipairs(members) do
+      maybeYield("members-new", i, memberTotal)
       local id = photo.localIdentifier
       if id and not recordedIds[id] then
         counts.newCount = counts.newCount + 1

@@ -24,19 +24,21 @@ Published 1   Incomplete 0   Skipped 0   Failed 0   |   Pending 3   Up to date 8
 published    Flickr  >  Portfolio                      done in 41s
 publishing   Flickr  >  Travel / Iceland               publishing... 1m 12s
 incomplete   Hard Drive  >  Web exports                still 2 new
-stalled      SmugMug  >  Family                        no progress; moved on after 15m 02s
+publishing   SmugMug  >  Family                         time limit reached; waiting for Lightroom…
 pending      Hard Drive  >  Archive                    3 new, 1 modified
 up to date   Zenfolio  >  Prints                       nothing pending
 waiting      SmugMug  >  Events
 ```
 
-Discovery and publishing are interleaved: as soon as a collection with pending work is found, it starts publishing while the rest of the catalog is still being checked. Only one `publishNow` runs at a time. The window stays open when the run ends so you can read the results.
+Only one `publishNow` runs at a time. The next collection is not started until Lightroom's completion callback fires for the current one, so multi-hour exports never stack. **Skip** (or cancel) still waits for that callback first; only if Lightroom never signals done within three minutes does the run move on (a leftover export may still be running). Catalog scanning during a publish is off by default (it competes for CPU/disk); turn on **Scan while publishing** if you want interleaved discovery. The window stays open when the run ends so you can read the results.
 
-- **Skip current** — gives up on the collection in progress and moves to the next one.
+- **Skip current** — marks the collection skipped, waits for Lightroom to finish the current export, then moves on (with the same callback wait / abandon safety net).
 - **Stop after current** — stops queueing new collections; the one in progress is allowed to finish.
 - **Close window** — closes the window. The run keeps going.
 - **Reveal log** — opens the folder containing the run log.
-- **Give up if nothing happens for** — stall limit (default 15 minutes, remembered between runs).
+- **Give up after** — optional wall-clock reminder for one collection (default **no limit**, remembered between runs). If the limit is reached, the UI warns but the plug-in **keeps waiting** for Lightroom's callback; it does not move on by itself. Use Skip if a service is truly stuck. Older installs that used 5- or 15-minute defaults are migrated to no limit once.
+- **Pause between collections** — optional idle gap after each publish so disk / sync clients can catch up (remembered between runs).
+- **Scan while publishing** — when checked, keeps discovering other collections during an export (heavier on the machine).
 
 Lightroom's floating windows have no minimize button, so the run is also reported in Lightroom's own progress area at the top left. That stays visible after the window is closed and carries the cancel control for the whole run.
 
@@ -45,7 +47,7 @@ Lightroom's floating windows have no minimize button, so the run is also reporte
 A publish service that fails usually puts up its own error dialog — for example `Can't update this collection. An internal error has occurred: bad argument #1 to '?' (string expected, got nil)`. That message comes from the service's own code, not from this plug-in, and cannot be suppressed from here. What this plug-in can do is refuse to get stuck behind one:
 
 - An error raised by `publishNow` is recorded against that row and the run continues.
-- While a collection publishes, its remaining count is re-checked every 20 seconds. If nothing has completed within the stall limit, the collection is marked `stalled` and the run moves on. Watching for progress rather than total elapsed time means a slow but healthy upload is left alone.
+- While a collection publishes, its remaining count is re-checked every 20 seconds for the status display only. Many services (especially Hard Drive) do not update those counts until the export finishes, so a flat count is **not** treated as stuck or abandoned. An optional **Give up after** wall-clock limit only shows a warning; the default is no limit so multi-hour exports wait for the real completion callback.
 - After each publish the collection is re-checked. If items are still pending, the row is marked `incomplete` rather than `published`, so a partial failure is visible instead of silently counted as success.
 - Any unexpected error in the run itself is reported in the window instead of killing the task.
 
@@ -74,6 +76,8 @@ Lightroom exposes no direct "has pending items" API. The plug-in compares collec
 | Published record no longer in the collection | to remove |
 
 If a collection's status cannot be read, it is queued and published anyway rather than skipped.
+
+Very large collections show live scan progress (`checking… members 400/12000`) and yield during the walk so the window does not look frozen on the first row.
 
 ## Development
 

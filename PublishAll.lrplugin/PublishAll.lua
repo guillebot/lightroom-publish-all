@@ -3,17 +3,19 @@
 
   Opens a floating window listing every published collection across all
   publish services, checks what is pending in each one, and publishes the
-  collections that have work. Publishing starts as soon as the first
-  collection with pending items is found; discovery of the rest continues
-  while that publish runs. Collections with nothing pending are skipped.
+  collections that have work. Only one publishNow runs at a time; the next
+  collection is not started until Lightroom's completion callback fires
+  until Lightroom's completion callback fires (Skip / Cancel wait for that
+  callback too, with a last-resort abandon timer). Discovery can optionally
+  keep scanning while a publish runs (off by default).
 
   Lightroom only uploads what it already considers pending (new / modified /
   to-remove); nothing is marked for republish here.
 
   The run is driven from a background task and reported through Lightroom's
   own progress area as well as the window, so closing the window does not
-  stop it. A publish service that hangs or raises its own error dialog is
-  skipped after a timeout instead of stalling the whole run.
+  stop it. A failed publishNow is recorded and the run continues with the
+  next collection.
 ]]
 
 local LrApplication = import "LrApplication"
@@ -34,18 +36,19 @@ local bind = LrView.bind
 
 local BAR_WIDTH = 30
 local POLL_SECONDS = 0.25
-local DEFAULT_STALL_MINUTES = 15
+-- Hour-long Hard Drive exports are normal; do not time them out by default.
+-- Pending counts often do not drop until the whole publish finishes, so
+-- "no progress" probes are only shown in the UI — they never abandon a run.
+local DEFAULT_STALL_MINUTES = 0
+local DEFAULT_PAUSE_BETWEEN_SECONDS = 0
+-- Scanning the catalog while an export is rendering fights for CPU/disk.
+-- Off by default so a publish run stays lighter on the machine.
+local DEFAULT_SCAN_WHILE_PUBLISHING = false
 
--- How often a publishing collection is re-counted to see whether it is still
--- making progress, and the collection size above which that probe is skipped
--- because walking the photo list is too expensive to repeat.
-local LIVENESS_PROBE_SECONDS = 20
-local LIVENESS_MAX_PHOTOS = 20000
-
--- If publishNow never invokes its completion callback and we cannot probe
--- pending counts (status was unreadable), give up after this many seconds
--- even when the stall popup is set to "no limit".
-local CALLBACK_FALLBACK_SECONDS = 120
+-- After Skip / Cancel we still wait for Lightroom's done callback so the next
+-- publishNow does not overlap. If that callback never arrives, abandon after
+-- this many seconds so a hung service cannot block the whole run forever.
+local ABANDON_AFTER_SECONDS = 180
 
 local function progressBar(done, total)
   local fraction = 0
@@ -202,17 +205,39 @@ local function buildContents(props, targets, state)
           end
         end,
       },
-      f:static_text { title = "Give up if nothing happens for" },
+    },
+
+    f:row {
+      fill_horizontal = 1,
+      spacing = f:control_spacing(),
+      f:static_text { title = "Give up after" },
       f:popup_menu {
         value = bind("stallMinutes"),
-        width_in_chars = 12,
+        width_in_chars = 14,
         items = {
           { title = "no limit", value = 0 },
-          { title = "5 minutes", value = 5 },
-          { title = "15 minutes", value = 15 },
           { title = "30 minutes", value = 30 },
-          { title = "60 minutes", value = 60 },
+          { title = "1 hour", value = 60 },
+          { title = "2 hours", value = 120 },
+          { title = "4 hours", value = 240 },
+          { title = "8 hours", value = 480 },
         },
+      },
+      f:static_text { title = "Pause between collections" },
+      f:popup_menu {
+        value = bind("pauseBetweenSeconds"),
+        width_in_chars = 12,
+        items = {
+          { title = "none", value = 0 },
+          { title = "5 seconds", value = 5 },
+          { title = "15 seconds", value = 15 },
+          { title = "30 seconds", value = 30 },
+          { title = "60 seconds", value = 60 },
+        },
+      },
+      f:checkbox {
+        title = "Scan while publishing",
+        value = bind("scanWhilePublishing"),
       },
     },
 
@@ -224,8 +249,8 @@ local function buildContents(props, targets, state)
   }
 end
 
--- Discovers pending collections and publishes them one at a time, starting
--- the first publish as soon as anything is queued (discovery keeps going).
+-- Discovers pending collections and publishes them one at a time. Never
+-- starts the next publishNow until Lightroom finishes the current one.
 local function runPublishPass(props, targets, state, progress, log)
   local function setProp(key, value)
     pcall(function()
@@ -332,9 +357,30 @@ local function runPublishPass(props, targets, state, progress, log)
     checked = checked + 1
 
     setProp("status_" .. i, "checking")
+    setProp("detail_" .. i, "scanning photos…")
     progress:setCaption(string.format("Checking %d of %d", i, #targets))
+    updateProgressUi()
+    LrTasks.yield()
 
-    local counts = PublishStatus.pendingCounts(target.collection)
+    local function countProgress(phase, done, total)
+      if total and total > 0 then
+        local labels = {
+          members = "members",
+          published = "publication records",
+          ["members-new"] = "new vs published",
+        }
+        setProp("detail_" .. i, string.format(
+          "checking… %s %d/%d",
+          labels[phase] or phase,
+          done,
+          total
+        ))
+      else
+        setProp("detail_" .. i, "checking…")
+      end
+    end
+
+    local counts = PublishStatus.pendingCounts(target.collection, countProgress)
     setProp("detail_" .. i, PublishStatus.describe(counts))
 
     if counts.unknown or counts.total > 0 then
@@ -388,15 +434,6 @@ local function runPublishPass(props, targets, state, progress, log)
       setProp("status_" .. i, "skipped")
       setProp("detail_" .. i, "skipped after " .. elapsedText(elapsed))
       log:write(string.format("skipped  %s after %s", target.label, elapsedText(elapsed)))
-    elseif outcome == "stalled" then
-      stats.skipped = stats.skipped + 1
-      issues[#issues + 1] = target.label .. " -- stalled after " .. elapsedText(elapsed)
-      setProp("status_" .. i, "stalled")
-      setProp("detail_" .. i, "no progress; moved on after " .. elapsedText(elapsed))
-      log:write(string.format(
-        "STALLED  %s -- no progress for the configured limit, moved on after %s",
-        target.label, elapsedText(elapsed)
-      ))
     elseif outcome == "cancelled" then
       setProp("status_" .. i, "cancelled")
       setProp("detail_" .. i, "cancelled after " .. elapsedText(elapsed))
@@ -439,32 +476,49 @@ local function runPublishPass(props, targets, state, progress, log)
       return true
     end
 
+    -- Optional wall-clock ceiling for the whole publish (0 = wait forever for
+    -- Lightroom's callback). Not based on pending-count "progress" — many
+    -- services only update those records when the export finishes.
     local stallSeconds = (tonumber(props.stallMinutes) or 0) * 60
-    local canProbe = entry.counts ~= nil
-      and not entry.counts.unknown
-      and (entry.counts.memberCount or 0) <= LIVENESS_MAX_PHOTOS
-    local remaining = entry.counts and entry.counts.total or nil
-    local hardLimit = stallSeconds
-    if not canProbe then
-      if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
-        hardLimit = CALLBACK_FALLBACK_SECONDS
-      end
-    end
+    -- Pending counts usually do not drop until publishNow finishes; re-walking
+    -- the catalog during export is expensive and can freeze the status UI.
+    local pendingAtStart = entry.counts and entry.counts.total or nil
 
     current = {
       entry = entry,
       startedAt = startedAt,
       publishState = publishState,
-      canProbe = canProbe,
-      remaining = remaining,
-      lastProgressAt = startedAt,
-      nextProbeAt = startedAt + LIVENESS_PROBE_SECONDS,
+      pendingAtStart = pendingAtStart,
       stallSeconds = stallSeconds,
-      hardLimit = hardLimit,
+      timeLimitWarned = false,
+      pendingOutcome = nil,
+      abandonAfter = nil,
     }
     return true
   end
 
+  local function pauseBetweenCollections()
+    local seconds = tonumber(props.pauseBetweenSeconds) or 0
+    if seconds <= 0 or stopping() or progress:isCanceled() then
+      return
+    end
+    local untilAt = LrDate.currentTime() + seconds
+    while LrDate.currentTime() < untilAt do
+      if stopping() or progress:isCanceled() then
+        return
+      end
+      local left = math.ceil(untilAt - LrDate.currentTime())
+      setProp("headline", string.format("Pausing %ds before next collection…", left))
+      setProp("footer", "Letting the machine catch up before the next publish.")
+      LrTasks.sleep(POLL_SECONDS)
+    end
+    setProp("footer", "Closing this window does not stop the run. Log: " .. log.path)
+  end
+
+  -- Only one publishNow may be in flight. Skip / cancel set pendingOutcome
+  -- but we still wait for Lightroom's completion callback (then abandon only
+  -- after ABANDON_AFTER_SECONDS). Optional wall-clock limit is UI-only. A
+  -- successful done callback always counts as done (or incomplete).
   local function pollPublish()
     if not current then
       return
@@ -477,64 +531,108 @@ local function runPublishPass(props, targets, state, progress, log)
     local outcome = nil
 
     if current.publishState.done then
-      outcome = "done"
+      if current.pendingOutcome == "skipped" or current.pendingOutcome == "cancelled" then
+        outcome = current.pendingOutcome
+      elseif progress:isCanceled() then
+        outcome = "cancelled"
+      else
+        -- Successful callback wins over an earlier wall-clock warning.
+        outcome = "done"
+      end
     elseif progress:isCanceled() then
-      outcome = "cancelled"
-    elseif props.skipRequested then
-      outcome = "skipped"
+      if current.pendingOutcome ~= "cancelled" then
+        current.pendingOutcome = "cancelled"
+        current.abandonAfter = now + ABANDON_AFTER_SECONDS
+        setProp("detail_" .. i, "cancelled; waiting for Lightroom to finish…")
+        log:write("cancel   waiting for Lightroom callback on " .. target.label)
+      elseif current.abandonAfter and now > current.abandonAfter then
+        outcome = "cancelled"
+        log:write("cancel   abandoned wait for " .. target.label)
+      end
+    elseif props.skipRequested and current.pendingOutcome ~= "skipped" and current.pendingOutcome ~= "cancelled" then
+      current.pendingOutcome = "skipped"
+      current.abandonAfter = now + ABANDON_AFTER_SECONDS
+      setProp("detail_" .. i, "skip requested; waiting for Lightroom to finish…")
+      setProp("footer", "Waiting for the current export to finish before starting the next.")
+      log:write("skip     waiting for Lightroom callback on " .. target.label)
+    elseif current.pendingOutcome then
+      setProp("detail_" .. i, string.format(
+        "waiting for Lightroom to finish… %s",
+        elapsedText(now - current.startedAt)
+      ))
+      if current.abandonAfter and now > current.abandonAfter then
+        outcome = current.pendingOutcome
+        log:write(string.format(
+          "ABANDON  %s -- Lightroom never signalled done; moving on (a leftover export may still be running)",
+          target.label
+        ))
+      end
     else
       local detail = "publishing... " .. elapsedText(now - current.startedAt)
-
-      if current.canProbe and now >= current.nextProbeAt then
-        current.nextProbeAt = now + LIVENESS_PROBE_SECONDS
-        local snapshot = PublishStatus.pendingCounts(target.collection)
-        if not snapshot.unknown then
-          if current.remaining == nil or snapshot.total < current.remaining then
-            current.remaining = snapshot.total
-            current.lastProgressAt = now
-          end
-        end
-      end
-
-      if current.remaining then
-        detail = detail .. "  (" .. current.remaining .. " left)"
+      if current.pendingAtStart then
+        detail = detail .. "  (" .. current.pendingAtStart .. " pending at start)"
       end
       setProp("detail_" .. i, detail)
 
-      if current.canProbe then
-        if current.stallSeconds > 0 and (now - current.lastProgressAt) > current.stallSeconds then
-          outcome = "stalled"
-        end
-      elseif (now - current.startedAt) > current.hardLimit then
-        outcome = "stalled"
+      -- Optional wall-clock warning only (no auto-abandon). Pending-count
+      -- stagnation is not used — slow exports often show no count change for hours.
+      if current.stallSeconds > 0 and not current.timeLimitWarned
+          and (now - current.startedAt) > current.stallSeconds then
+        current.timeLimitWarned = true
+        setProp("detail_" .. i, "time limit reached; waiting for Lightroom to finish…")
+        setProp("footer", "Time limit reached; still waiting for Lightroom. Skip to move on.")
+        log:write(string.format(
+          "limit    wall-clock limit reached on %s after %s; still waiting for callback",
+          target.label, elapsedText(now - current.startedAt)
+        ))
       end
     end
 
     if outcome then
       settleOutcome(entry, outcome, current.startedAt)
       current = nil
+      if outcome ~= "cancelled" and not stopping() and not progress:isCanceled() then
+        pauseBetweenCollections()
+      end
     end
   end
 
   refreshCounters()
   updateProgressUi()
 
-  -- Interleaved discovery + sequential publish: start the first publish as
-  -- soon as anything is queued; keep scanning while a publish is in flight.
-  while true do
+  -- Sequential publish (never more than one publishNow in flight). Discovery
+  -- can optionally keep scanning while a publish runs; off by default so
+  -- rendering does not compete with catalog walks.
+  local function maybeStartPublish()
     if not current and #queue > 0 and not stopping() then
       startPublish()
       updateProgressUi()
     end
+  end
 
+  while true do
+    maybeStartPublish()
+
+    -- Poll before catalog discovery so a long pendingCounts walk cannot hide
+    -- elapsed time, skip/cancel handling, or the abandon timer.
+    if current then
+      pollPublish()
+      updateProgressUi()
+    end
+
+    local scanWhilePublishing = props.scanWhilePublishing == true
     if not discoveryDone and not stopping() then
       if not current then
+        -- Scan up-to-date collections until the first pending one is found, or
+        -- finish the list. When a pending collection appears, publish it before
+        -- scanning more unless scanWhilePublishing is enabled.
         while not discoveryDone and #queue == 0 and not stopping() do
           discoverOne()
           updateProgressUi()
           LrTasks.yield()
+          maybeStartPublish()
         end
-      else
+      elseif scanWhilePublishing then
         discoverOne()
         updateProgressUi()
       end
@@ -542,18 +640,26 @@ local function runPublishPass(props, targets, state, progress, log)
       discoveryDone = true
     end
 
+    maybeStartPublish()
+
     if current then
-      pollPublish()
-      updateProgressUi()
-      if current then
-        LrTasks.sleep(POLL_SECONDS)
-      end
+      LrTasks.sleep(POLL_SECONDS)
     elseif discoveryDone and #queue == 0 then
       break
     elseif stopping() then
       break
     else
-      LrTasks.yield()
+      -- More catalog to scan after a publish finished (queue drained, discovery
+      -- not done). Do not scan ahead when pending work is already queued and
+      -- scanWhilePublishing is off — startPublish runs above on the next lines.
+      if not discoveryDone and (scanWhilePublishing or #queue == 0) then
+        discoverOne()
+        updateProgressUi()
+        LrTasks.yield()
+        maybeStartPublish()
+      else
+        LrTasks.yield()
+      end
     end
   end
 
@@ -624,10 +730,31 @@ LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context
   props.running = true
   props.stopRequested = false
   props.skipRequested = false
-  props.stallMinutes = prefs.stallMinutes or DEFAULT_STALL_MINUTES
+  -- Older builds used short "no pending-count change" timeouts (5 / 15 min) that
+  -- false-triggered on hour-long exports. Promote those to no limit once.
+  local stallPref = prefs.stallMinutes
+  if stallPref == nil then
+    stallPref = DEFAULT_STALL_MINUTES
+  elseif stallPref == 5 or stallPref == 15 then
+    stallPref = 0
+    prefs.stallMinutes = 0
+  end
+  props.stallMinutes = stallPref
+  props.pauseBetweenSeconds = prefs.pauseBetweenSeconds or DEFAULT_PAUSE_BETWEEN_SECONDS
+  if prefs.scanWhilePublishing == nil then
+    props.scanWhilePublishing = DEFAULT_SCAN_WHILE_PUBLISHING
+  else
+    props.scanWhilePublishing = prefs.scanWhilePublishing and true or false
+  end
 
   props:addObserver("stallMinutes", function()
     prefs.stallMinutes = props.stallMinutes
+  end)
+  props:addObserver("pauseBetweenSeconds", function()
+    prefs.pauseBetweenSeconds = props.pauseBetweenSeconds
+  end)
+  props:addObserver("scanWhilePublishing", function()
+    prefs.scanWhilePublishing = props.scanWhilePublishing and true or false
   end)
 
   for i = 1, #targets do
