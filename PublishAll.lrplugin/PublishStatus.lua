@@ -67,7 +67,7 @@ function PublishStatus.pendingCounts(collection)
 
       local published = wasPublished(publishedPhoto)
 
-      if id and not memberIds[id] then
+      if not id or not memberIds[id] then
         if published then
           counts.removedCount = counts.removedCount + 1
         end

@@ -32,9 +32,16 @@ function PublishLog.create()
   pcall(function()
     local attributes = LrFileUtils.fileAttributes(self.path)
     if attributes and attributes.fileSize and attributes.fileSize > MAX_BYTES then
-      local file = io.open(self.path, "w")
-      if file then
-        file:close()
+      local backupPath = self.path .. ".1"
+      if LrFileUtils.exists(backupPath) then
+        LrFileUtils.delete(backupPath)
+      end
+      local moved = LrFileUtils.move(self.path, backupPath)
+      if not moved then
+        local file = io.open(self.path, "w")
+        if file then
+          file:close()
+        end
       end
     end
   end)

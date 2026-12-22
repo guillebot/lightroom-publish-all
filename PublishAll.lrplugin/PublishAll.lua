@@ -35,6 +35,7 @@ local bind = LrView.bind
 local BAR_WIDTH = 30
 local POLL_SECONDS = 0.25
 local DEFAULT_STALL_MINUTES = 15
+local RUN_LOCK_KEY = "PublishAll.running"
 
 -- How often a publishing collection is re-counted to see whether it is still
 -- making progress, and the collection size above which that probe is skipped
@@ -332,7 +333,9 @@ local function runPublishPass(props, targets, state, progress, log)
     checked = checked + 1
 
     setProp("status_" .. i, "checking")
-    progress:setCaption(string.format("Checking %d of %d", i, #targets))
+    if not current then
+      progress:setCaption(string.format("Checking %d of %d", i, #targets))
+    end
 
     local counts = PublishStatus.pendingCounts(target.collection)
     setProp("detail_" .. i, PublishStatus.describe(counts))
@@ -439,17 +442,10 @@ local function runPublishPass(props, targets, state, progress, log)
       return true
     end
 
-    local stallSeconds = (tonumber(props.stallMinutes) or 0) * 60
     local canProbe = entry.counts ~= nil
       and not entry.counts.unknown
       and (entry.counts.memberCount or 0) <= LIVENESS_MAX_PHOTOS
     local remaining = entry.counts and entry.counts.total or nil
-    local hardLimit = stallSeconds
-    if not canProbe then
-      if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
-        hardLimit = CALLBACK_FALLBACK_SECONDS
-      end
-    end
 
     current = {
       entry = entry,
@@ -459,8 +455,6 @@ local function runPublishPass(props, targets, state, progress, log)
       remaining = remaining,
       lastProgressAt = startedAt,
       nextProbeAt = startedAt + LIVENESS_PROBE_SECONDS,
-      stallSeconds = stallSeconds,
-      hardLimit = hardLimit,
     }
     return true
   end
@@ -501,12 +495,19 @@ local function runPublishPass(props, targets, state, progress, log)
       end
       setProp("detail_" .. i, detail)
 
+      local stallSeconds = (tonumber(props.stallMinutes) or 0) * 60
       if current.canProbe then
-        if current.stallSeconds > 0 and (now - current.lastProgressAt) > current.stallSeconds then
+        if stallSeconds > 0 and (now - current.lastProgressAt) > stallSeconds then
           outcome = "stalled"
         end
-      elseif (now - current.startedAt) > current.hardLimit then
-        outcome = "stalled"
+      else
+        local hardLimit = stallSeconds
+        if hardLimit <= 0 or hardLimit > CALLBACK_FALLBACK_SECONDS then
+          hardLimit = CALLBACK_FALLBACK_SECONDS
+        end
+        if (now - current.startedAt) > hardLimit then
+          outcome = "stalled"
+        end
       end
     end
 
@@ -601,6 +602,20 @@ end
 -- postAsyncTaskWithContext starts a real async task that may yield, and
 -- supplies a function context for property bindings / progress scopes.
 LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context)
+  if package.loaded[RUN_LOCK_KEY] then
+    LrDialogs.message(
+      "Publish All Pending",
+      "A publish run is already in progress.",
+      "info"
+    )
+    return
+  end
+
+  package.loaded[RUN_LOCK_KEY] = true
+  context:addCleanupHandler(function()
+    package.loaded[RUN_LOCK_KEY] = nil
+  end)
+
   local targets = collectTargets()
 
   if #targets == 0 then
@@ -679,6 +694,7 @@ LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context
   end
 
   state.finished = true
+  package.loaded[RUN_LOCK_KEY] = nil
   progress:done()
 
   if state.closed then
