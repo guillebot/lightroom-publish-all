@@ -83,6 +83,15 @@ If a collection's status cannot be read, it is queued and published anyway rathe
 python tools/check_lua_blocks.py
 ```
 
+Unit tests run outside Lightroom against fake SDK modules. They cover pending detection, log rotation, and status-window formatting. They need a Lua 5.1-compatible interpreter (`brew install luajit` or `apt install lua5.1`):
+
+```bash
+luajit tests/run_tests.lua                 # or: lua5.1 tests/run_tests.lua
+python3 -m unittest discover -s tests      # tests for check_lua_blocks.py
+```
+
+GitHub Actions runs all of these on every push and pull request.
+
 ## Requirements
 
 - Adobe Lightroom Classic (SDK 5+, for the floating window)

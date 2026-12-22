@@ -1,4 +1,4 @@
-name: Check Lua
+name: Check
 
 on:
   push:
@@ -13,11 +13,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Lua 5.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.1
+
       - name: Structural Lua check
         run: python3 tools/check_lua_blocks.py
 
       - name: Lua 5.1 syntax check
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lua5.1
-          luac5.1 -p PublishAll.lrplugin/*.lua
+        run: luac5.1 -p PublishAll.lrplugin/*.lua
+
+      - name: Lua unit tests
+        run: lua5.1 tests/run_tests.lua
+
+      - name: Python tests
+        run: python3 -m unittest discover -s tests -v

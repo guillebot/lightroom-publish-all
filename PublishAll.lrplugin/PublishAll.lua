@@ -27,12 +27,14 @@ local LrShell = import "LrShell"
 local LrTasks = import "LrTasks"
 local LrView = import "LrView"
 
+local PublishFormat = require "PublishFormat"
 local PublishLog = require "PublishLog"
 local PublishStatus = require "PublishStatus"
 
 local bind = LrView.bind
+local progressBar = PublishFormat.progressBar
+local elapsedText = PublishFormat.elapsedText
 
-local BAR_WIDTH = 30
 local POLL_SECONDS = 0.25
 local DEFAULT_STALL_MINUTES = 15
 local RUN_LOCK_KEY = "PublishAll.running"
@@ -47,35 +49,6 @@ local LIVENESS_MAX_PHOTOS = 20000
 -- pending counts (status was unreadable), give up after this many seconds
 -- even when the stall popup is set to "no limit".
 local CALLBACK_FALLBACK_SECONDS = 120
-
-local function progressBar(done, total)
-  local fraction = 0
-  if total and total > 0 then
-    fraction = done / total
-  end
-  if fraction < 0 then
-    fraction = 0
-  elseif fraction > 1 then
-    fraction = 1
-  end
-
-  local filled = math.floor(fraction * BAR_WIDTH + 0.5)
-  return string.format(
-    "[%s%s]  %d%%  (%d/%d)",
-    string.rep("=", filled),
-    string.rep("-", BAR_WIDTH - filled),
-    math.floor(fraction * 100 + 0.5),
-    done,
-    total or 0
-  )
-end
-
-local function elapsedText(seconds)
-  if seconds < 60 then
-    return string.format("%ds", math.floor(seconds))
-  end
-  return string.format("%dm %02ds", math.floor(seconds / 60), math.floor(seconds % 60))
-end
 
 local function collectTargets()
   local targets = {}
