@@ -66,6 +66,51 @@ local d = [=[ end ]] end ]=]
 """
         self.assertEqual(self.check_source(source), [])
 
+    def test_multiline_comments_preserve_line_numbers(self):
+        source = """--[[
+line 2
+line 3
+]]
+local x = package.loaded
+"""
+        self.assertEqual(
+            self.check_source(source),
+            ["forbidden Lightroom sandbox global 'package' at line 5"],
+        )
+
+    def test_forbidden_sandbox_globals_are_rejected(self):
+        cases = [
+            ("if package.loaded.x then end\n", "package"),
+            ("dofile('x.lua')\n", "dofile"),
+            ("loadfile('x.lua')\n", "loadfile"),
+            ("loadstring('return 1')\n", "loadstring"),
+            ("local tb = debug.traceback()\n", "debug"),
+            ("setfenv(1, {})\n", "setfenv"),
+            ("local e = getfenv(1)\n", "getfenv"),
+        ]
+        for source, name in cases:
+            with self.subTest(global_name=name):
+                self.assertEqual(
+                    self.check_source(source),
+                    [f"forbidden Lightroom sandbox global '{name}' at line 1"],
+                )
+
+    def test_os_execute_is_rejected(self):
+        self.assertEqual(
+            self.check_source("os.execute('echo hi')\n"),
+            ["forbidden Lightroom sandbox call 'os.execute' at line 1"],
+        )
+
+    def test_forbidden_names_as_fields_methods_or_strings_are_allowed(self):
+        source = """
+-- package.loaded and os.execute in a comment
+local s = "package.loaded debug.traceback os.execute"
+local x = obj.package
+local y = logger:debug("ok")
+local z = t.loadfile
+"""
+        self.assertEqual(self.check_source(source), [])
+
     def test_utf8_bom_is_rejected(self):
         problems = self.check_bytes(b"\xef\xbb\xbflocal x = 1\n")
         self.assertEqual(problems, ["file starts with a UTF-8 BOM; Lightroom requires none"])

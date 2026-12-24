@@ -28,6 +28,7 @@ local LrTasks = import "LrTasks"
 local LrView = import "LrView"
 
 local PublishFormat = require "PublishFormat"
+local PublishLock = require "PublishLock"
 local PublishLog = require "PublishLog"
 local PublishStatus = require "PublishStatus"
 
@@ -37,7 +38,6 @@ local elapsedText = PublishFormat.elapsedText
 
 local POLL_SECONDS = 0.25
 local DEFAULT_STALL_MINUTES = 15
-local RUN_LOCK_KEY = "PublishAll.running"
 
 -- How often a publishing collection is re-counted to see whether it is still
 -- making progress, and the collection size above which that probe is skipped
@@ -575,7 +575,8 @@ end
 -- postAsyncTaskWithContext starts a real async task that may yield, and
 -- supplies a function context for property bindings / progress scopes.
 LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context)
-  if package.loaded[RUN_LOCK_KEY] then
+  local runToken = PublishLock.acquire()
+  if not runToken then
     LrDialogs.message(
       "Publish All Pending",
       "A publish run is already in progress.",
@@ -584,9 +585,8 @@ LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context
     return
   end
 
-  package.loaded[RUN_LOCK_KEY] = true
   context:addCleanupHandler(function()
-    package.loaded[RUN_LOCK_KEY] = nil
+    PublishLock.release(runToken)
   end)
 
   local targets = collectTargets()
@@ -667,7 +667,7 @@ LrFunctionContext.postAsyncTaskWithContext("PublishAllPending", function(context
   end
 
   state.finished = true
-  package.loaded[RUN_LOCK_KEY] = nil
+  PublishLock.release(runToken)
   progress:done()
 
   if state.closed then
