@@ -543,7 +543,7 @@ local function createLrSandbox(opts)
   local messages = {}
   local bezels = {}
   local publishedNames = {}
-  local prefsStore = {}
+  local prefsStore = opts.prefs or {}
   local progressDoneCount = 0
   local openDialogs = {}
   local now = 1000
@@ -552,7 +552,8 @@ local function createLrSandbox(opts)
     local factory = {}
     setmetatable(factory, {
       __index = function(_, widgetName)
-        return function(spec)
+        -- Called with colon syntax (f:row { ... }), so the spec is the 2nd arg.
+        return function(_, spec)
           return { widget = widgetName, spec = spec }
         end
       end,
@@ -662,6 +663,9 @@ local function createLrSandbox(opts)
         setCaption = function() end,
         setPortionComplete = function() end,
         isCanceled = function()
+          if opts.isCanceled and opts.isCanceled(now) then
+            canceled = true
+          end
           return canceled
         end,
         done = function()
@@ -681,7 +685,7 @@ local function createLrSandbox(opts)
       sleep = function(seconds)
         now = now + (seconds or 0)
         if opts.onSleep then
-          opts.onSleep(openDialogs)
+          opts.onSleep(openDialogs, now)
         end
         for _, d in ipairs(openDialogs) do
           if d.autoClose and not d.closed then
@@ -945,6 +949,279 @@ test("sandbox e2e: closing a finished window does not steal a second run's lock"
   eq(lock.isLocked(), true, "Run 1 cleanup must not release Run 2's lock")
   eq(lock.release(secondRunLockedDuringFirstClose), true)
   eq(lock.isLocked(), false)
+end)
+
+-- No-stacking scheduler tests ------------------------------------------------
+--
+-- A fake Lightroom publish queue: publishNow only enqueues a job, Lightroom
+-- works on one job at a time as the fake clock advances, and maxDepth records
+-- how many plug-in publishes were ever handed to Lightroom at once.
+
+local function fakeLightroomQueue()
+  local lr = { jobs = {}, maxDepth = 0, order = {} }
+
+  function lr.publishNow(spec, done)
+    lr.jobs[#lr.jobs + 1] = { spec = spec, done = done }
+    lr.order[#lr.order + 1] = spec.name
+    if #lr.jobs > lr.maxDepth then
+      lr.maxDepth = #lr.jobs
+    end
+  end
+
+  local function publishUpTo(spec, target)
+    while spec.publishedCount < target do
+      spec.publishedCount = spec.publishedCount + 1
+      local p = spec.members[spec.publishedCount]
+      spec.records[#spec.records + 1] = publishedPhoto { photo = p, remoteId = "r" .. p.localIdentifier, publishCount = 1 }
+    end
+  end
+
+  function lr.tick(now)
+    local job = lr.jobs[1]
+    if not job then
+      return
+    end
+    local spec = job.spec
+    job.startedAt = job.startedAt or now
+    if spec.hang then
+      return
+    end
+    local frac = 1
+    if spec.duration > 0 then
+      frac = math.min(1, (now - job.startedAt) / spec.duration)
+    end
+    if spec.incremental ~= false then
+      local todo = #spec.members - spec.initialPublished
+      publishUpTo(spec, spec.initialPublished + math.floor(todo * frac))
+    end
+    if frac >= 1 then
+      publishUpTo(spec, #spec.members)
+      table.remove(lr.jobs, 1)
+      if spec.callback ~= false then
+        job.done()
+      end
+    end
+  end
+
+  return lr
+end
+
+local function lrCollection(lr, name, memberCount, alreadyPublished, spec)
+  local members = {}
+  for n = 1, memberCount do
+    members[n] = photo(n)
+  end
+  local records = {}
+  spec.name = name
+  spec.members = members
+  spec.records = records
+  spec.publishedCount = 0
+  spec.initialPublished = alreadyPublished
+  for n = 1, alreadyPublished do
+    records[n] = publishedPhoto { photo = members[n], remoteId = "r" .. n, publishCount = 1 }
+  end
+  spec.publishedCount = alreadyPublished
+  return collection(members, records, {
+    name = spec.photosError and nil or name,
+    photosError = spec.photosError,
+    onPublish = function(done)
+      lr.publishNow(spec, done)
+    end,
+  })
+end
+
+local function oneService(collections)
+  return {
+    getName = function() return "Svc" end,
+    getPluginId = function() return "svc" end,
+    getChildCollections = function() return collections end,
+    getChildCollectionSets = function() return {} end,
+  }
+end
+
+local function findButton(node, boundKey)
+  if type(node) ~= "table" then
+    return nil
+  end
+  if node.widget == "push_button" and type(node.spec) == "table"
+    and type(node.spec.title) == "table" and node.spec.title.bound == boundKey then
+    return node
+  end
+  local children = node.spec or node
+  if type(children) == "table" then
+    for _, child in ipairs(children) do
+      local found = findButton(child, boundKey)
+      if found then
+        return found
+      end
+    end
+  end
+  return nil
+end
+
+local function runWithLightroom(lr, collections, opts)
+  opts = opts or {}
+  local startedAt = nil
+  local sb
+  sb = createLrSandbox({
+    services = { oneService(collections) },
+    prefs = opts.prefs,
+    isCanceled = opts.isCanceled,
+    onSleep = function(dialogs, now)
+      startedAt = startedAt or now
+      assert(now - startedAt < 6 * 3600, "runaway run: fake clock passed 6 hours")
+      lr.tick(now)
+      if opts.onTick then
+        opts.onTick(now - startedAt, dialogs)
+      end
+    end,
+  })
+  sb.runScript("PublishAll.lua")
+  return sb
+end
+
+test("no-stack: >20k photo collection waits for Lightroom, then the next one starts", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local big = lrCollection(lr, "Big", 22700, 18000, { duration = 600 })
+  local small = lrCollection(lr, "Small", 50, 0, { duration = 30 })
+  runWithLightroom(lr, { big, small })
+
+  eq(lr.maxDepth, 1, "never more than one publish handed to Lightroom")
+  eq(#lr.order, 2)
+  eq(lr.order[1], "Big")
+  eq(lr.order[2], "Small")
+  local logText = readFile(logFile)
+  assert(logText:find("done     Svc  >  Big in 10m", 1, true), "big collection finished after its real 10 minutes")
+  assert(not logText:find("STALLED", 1, true), "no timeout-based move-on")
+  assert(not logText:find("WAITING", 1, true), "steady progress is not flagged")
+  assert(logText:find("Finished. Published 2 of 2", 1, true))
+end)
+
+test("no-stack: no visible progress past the stall limit is flagged but never moved on", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  -- Catalog only updated at the very end (like a service that commits once).
+  local slow = lrCollection(lr, "Slow", 400, 0, { duration = 40 * 60, incremental = false })
+  local next1 = lrCollection(lr, "Next", 10, 0, { duration = 10 })
+  local startsBeforeSlowDone = nil
+  runWithLightroom(lr, { slow, next1 }, {
+    prefs = { stallMinutes = 15 },
+    onTick = function(elapsed)
+      if elapsed > 39 * 60 and startsBeforeSlowDone == nil then
+        startsBeforeSlowDone = #lr.order
+      end
+    end,
+  })
+
+  eq(startsBeforeSlowDone, 1, "next collection not started while Slow is still publishing")
+  eq(lr.maxDepth, 1)
+  eq(lr.order[2], "Next")
+  local logText = readFile(logFile)
+  local _, warnings = logText:gsub("WAITING  Svc  >  Slow", "")
+  eq(warnings, 1, "one no-progress warning")
+  assert(logText:find("done     Svc  >  Slow in 40m", 1, true))
+  assert(logText:find("Published 2 of 2", 1, true))
+end)
+
+test("no-stack: 'no limit' and unreadable status still wait for the callback", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local unknown = lrCollection(lr, "Unknown", 30000, 0, { duration = 25 * 60, photosError = "status boom" })
+  local after = lrCollection(lr, "After", 5, 0, { duration = 5 })
+  runWithLightroom(lr, { unknown, after }, { prefs = { stallMinutes = 0 } })
+
+  eq(lr.maxDepth, 1)
+  eq(#lr.order, 2)
+  local logText = readFile(logFile)
+  assert(not logText:find("STALLED", 1, true))
+  assert(logText:find("done     Svc  >  After", 1, true))
+end)
+
+test("no-stack: publish that never calls back is done once nothing is pending", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local silent = lrCollection(lr, "Silent", 100, 0, { duration = 90, callback = false })
+  local next1 = lrCollection(lr, "Next", 10, 0, { duration = 10 })
+  runWithLightroom(lr, { silent, next1 })
+
+  eq(lr.maxDepth, 1)
+  eq(lr.order[2], "Next")
+  local logText = readFile(logFile)
+  assert(logText:find("Silent in .- %(nothing left pending; Lightroom never called back%)"), "silent publish settled by pending count")
+  assert(logText:find("Published 2 of 2", 1, true))
+end)
+
+test("no-stack: Skip waits for Lightroom; only a second press forces the next publish", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local stuck = lrCollection(lr, "Stuck", 20, 0, { hang = true })
+  local next1 = lrCollection(lr, "Next", 10, 0, { duration = 10 })
+  local skipButton = nil
+  local orderAfterFirstSkip = nil
+  runWithLightroom(lr, { stuck, next1 }, {
+    onTick = function(elapsed, dialogs)
+      skipButton = skipButton or findButton(dialogs[1].spec.contents, "skipTitle")
+      if elapsed >= 60 and elapsed < 60.25 then
+        skipButton.spec.action()
+      elseif elapsed >= 600 and elapsed < 600.25 then
+        orderAfterFirstSkip = #lr.order
+        skipButton.spec.action()
+      end
+    end,
+  })
+
+  eq(orderAfterFirstSkip, 1, "first Skip must not start another publish")
+  eq(lr.order[2], "Next", "second press forces the next one")
+  local logText = readFile(logFile)
+  assert(logText:find("skip     Svc  >  Stuck", 1, true))
+  assert(logText:find("FORCED   Svc  >  Stuck", 1, true))
+end)
+
+test("no-stack: Skip then Lightroom-side cancel continues without stacking", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local stuckSpec = { hang = true }
+  local stuck = lrCollection(lr, "Stuck", 20, 0, stuckSpec)
+  local next1 = lrCollection(lr, "Next", 10, 0, { duration = 10 })
+  local skipButton = nil
+  runWithLightroom(lr, { stuck, next1 }, {
+    onTick = function(elapsed, dialogs)
+      skipButton = skipButton or findButton(dialogs[1].spec.contents, "skipTitle")
+      if elapsed >= 60 and elapsed < 60.25 then
+        skipButton.spec.action()
+      elseif elapsed >= 300 and elapsed < 300.25 then
+        -- User cancels the publish in Lightroom's activity area.
+        local job = table.remove(lr.jobs, 1)
+        job.done()
+      end
+    end,
+  })
+
+  eq(lr.maxDepth, 1)
+  eq(lr.order[2], "Next")
+  local logText = readFile(logFile)
+  assert(not logText:find("FORCED", 1, true))
+  assert(logText:find("PARTIAL  Svc  >  Stuck", 1, true), "cancelled publish shows as incomplete")
+end)
+
+test("no-stack: cancelling the run never starts another publish", function()
+  resetLogFiles()
+  local lr = fakeLightroomQueue()
+  local stuck = lrCollection(lr, "Stuck", 20, 0, { hang = true })
+  local next1 = lrCollection(lr, "Next", 10, 0, { duration = 10 })
+  local t0 = nil
+  runWithLightroom(lr, { stuck, next1 }, {
+    isCanceled = function(now)
+      t0 = t0 or now
+      return now - t0 > 45 * 60
+    end,
+  })
+
+  eq(#lr.order, 1)
+  local logText = readFile(logFile)
+  assert(logText:find("cancel   Svc  >  Stuck", 1, true))
+  assert(logText:find("Cancelled. Published 0 of 2", 1, true))
 end)
 
 -- Info.lua & plugin file syntax ----------------------------------------------

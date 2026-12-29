@@ -24,19 +24,19 @@ Published 1   Incomplete 0   Skipped 0   Failed 0   |   Pending 3   Up to date 8
 published    Flickr  >  Portfolio                      done in 41s
 publishing   Flickr  >  Travel / Iceland               publishing... 1m 12s
 incomplete   Hard Drive  >  Web exports                still 2 new
-stalled      SmugMug  >  Family                        no progress; moved on after 15m 02s
+no progress  SmugMug  >  Family                        no progress for 15m 02s; waiting for Lightroom
 pending      Hard Drive  >  Archive                    3 new, 1 modified
 up to date   Zenfolio  >  Prints                       nothing pending
 waiting      SmugMug  >  Events
 ```
 
-Discovery and publishing are interleaved: as soon as a collection with pending work is found, it starts publishing while the rest of the catalog is still being checked. Only one `publishNow` runs at a time. The window stays open when the run ends so you can read the results.
+Discovery and publishing are interleaved: as soon as a collection with pending work is found, it starts publishing while the rest of the catalog is still being checked. Only one `publishNow` is ever handed to Lightroom at a time: the next collection starts only after Lightroom has really finished the current one. The window stays open when the run ends so you can read the results.
 
-- **Skip current** — gives up on the collection in progress and moves to the next one.
+- **Skip current** — Lightroom's SDK cannot cancel a publish, so this does not start the next collection by itself; it waits until you cancel the publish in Lightroom's activity area (top left), then continues. Pressing it again (**Force next**) starts the next collection anyway, and Lightroom queues it behind the one still running.
 - **Stop after current** — stops queueing new collections; the one in progress is allowed to finish.
 - **Close window** — closes the window. The run keeps going.
 - **Reveal log** — opens the folder containing the run log.
-- **Give up if nothing happens for** — stall limit (default 15 minutes, remembered between runs).
+- **Flag no progress after** — how long a publish may show no progress before its row and the log flag it (default 15 minutes, remembered between runs). It never moves on by itself.
 
 Lightroom's floating windows have no minimize button, so the run is also reported in Lightroom's own progress area at the top left. That stays visible after the window is closed and carries the cancel control for the whole run.
 
@@ -45,7 +45,8 @@ Lightroom's floating windows have no minimize button, so the run is also reporte
 A publish service that fails usually puts up its own error dialog — for example `Can't update this collection. An internal error has occurred: bad argument #1 to '?' (string expected, got nil)`. That message comes from the service's own code, not from this plug-in, and cannot be suppressed from here. What this plug-in can do is refuse to get stuck behind one:
 
 - An error raised by `publishNow` is recorded against that row and the run continues.
-- While a collection publishes, its remaining count is re-checked every 20 seconds. If nothing has completed within the stall limit, the collection is marked `stalled` and the run moves on. Watching for progress rather than total elapsed time means a slow but healthy upload is left alone.
+- The next collection starts only when Lightroom calls `publishNow`'s completion callback, or when two pending re-checks in a row find nothing left (for services that never call back). There is no timeout that moves on by itself: Lightroom cannot cancel a publish from the SDK, so moving on would only queue another job behind the one still running, which is how earlier versions stacked several publishes at once.
+- While a collection publishes, its remaining count is re-checked every 20 seconds, or less often for big collections (the interval is ten times what one check takes, up to 5 minutes), so collections of any size are tracked. If nothing has completed within the limit, the row shows `no progress` and the log gets a `WAITING` line; the run keeps waiting for Lightroom.
 - After each publish the collection is re-checked. If items are still pending, the row is marked `incomplete` rather than `published`, so a partial failure is visible instead of silently counted as success.
 - Any unexpected error in the run itself is reported in the window instead of killing the task.
 
